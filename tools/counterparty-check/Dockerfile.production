@@ -1,0 +1,8 @@
+ARG PYTHON_IMAGE
+FROM ${PYTHON_IMAGE}
+WORKDIR /app
+COPY tools/counterparty-check/server.py tools/counterparty-check/checko_limits.py /app/
+COPY tools/counterparty-check/public/ /app/public/
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 GRO_BIND_HOST=0.0.0.0 GRO_ALLOW_PAID_REQUESTS=false GRO_CHECKO_STATE_DIR=/var/lib/gro-checking
+USER 10002:10002
+CMD ["python", "/app/server.py"]

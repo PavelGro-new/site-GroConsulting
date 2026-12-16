@@ -1,0 +1,14 @@
+# Template: production uses a generated override with pinned image/release values.
+services:
+  checking:
+    image: ${GRO_CHECKING_IMAGE:?Set the tested immutable checking image}
+    build:
+      context: ${GRO_CHECKING_RELEASE:?Set the tested release directory}
+      dockerfile: tools/counterparty-check/Dockerfile.production
+      args:
+        PYTHON_IMAGE: ${PYTHON_IMAGE:?Retain the approved base digest}
+    command: [python, /app/server.py]
+    environment:
+      GRO_CHECKO_STATE_DIR: /var/lib/gro-checking
+    volumes:
+      - /srv/gro/data/checking:/var/lib/gro-checking
