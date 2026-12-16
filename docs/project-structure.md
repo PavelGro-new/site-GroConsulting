@@ -26,13 +26,8 @@ Real `.env` files are intentionally not tracked. Use `.env.example` files as tem
 
 ## Deployment notes
 
-Current production server paths:
+Current production uses Docker: immutable source under `/srv/gro/releases/<commit>`, operational Compose files under `/srv/gro/infra`, and separate persistent Checko state under `/srv/gro/data/checking`. Historical `/var/www` direct-copy paths are obsolete for this VPS.
 
-- Main site: `/var/www/gro-consult.ru`
-- Currency calculator: `/var/www/currency.gro-consult.ru`
-- Counterparty check: `/var/www/checking.gro-consult.ru`
-- Leads API: `/var/www/site-leads-api`
-
-Before production deploy, create a backup under `/var/www/backups/`.
+Follow the [mandatory deployment runbook](deployment.md). All site operations include base + production-site + static-release + checking-budget. Never reset/reinitialize the existing Checko DB on restart/update, or replace its bind with a release-local/temporary directory. Preserve the 15-attempt budget and verified image rollback; an unrelated static update does not recreate Checking. Merge-only/documentation changes do not require redeploy.
 
 Important: the Git repository root is not the same thing as the main public web root. Do not deploy `/tools/`, `/services/`, `/docs/`, or deployment helper files to `https://gro-consult.ru/`. They are version-controlled sources. Deploy them only to their intended service/domain.

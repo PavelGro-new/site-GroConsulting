@@ -32,6 +32,8 @@ Provider keys, raw account credentials and client-specific private data are not 
 
 ## Verification and release
 
+The [mandatory deployment runbook](deployment.md) defines the four required Compose files, pre/post checks, targeted updates and non-resettable persistent state. Its rules apply to every later site release, including changes unrelated to Checking.
+
 The tests use invented data/mock providers only and run with `--network none`: exact15/16th rejection, simultaneous calls in eight processes, same-INN deduplication, process crash, restart persistence, Moscow midnight, TTL/error/negative caching, invalid input, storage failures, no redirects and actual HTTP429/normalized output. Two distinct test containers additionally retain a used15 counter and cached fake report using a shared QA-only directory. Local Chrome checks the unchanged RU/ZH frontend against a mocked429 API; this is not an actual provider call or production quota reset.
 
 Build using the existing approved Python digest, then operate with base + production-site + static-release + a generated **compose.checking-budget.yml** override. `compose.budget.example.yml` is only a template; image/release must be pinned. Recreate **only checking** with `--no-deps --no-build --pull never --wait`; other services/static image are not deployed. The API key remains in the existing root-only `/srv/gro/secrets/checko.env`.
