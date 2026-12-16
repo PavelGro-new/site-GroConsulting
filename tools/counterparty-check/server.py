@@ -7,6 +7,7 @@ import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from pathlib import Path
+from checko_limits import CheckoGate, LimitReached, LookupBusy, ProviderUnavailable, StorageUnavailable
 
 
 ROOT = Path(__file__).resolve().parent
@@ -27,10 +28,16 @@ def load_env(path: Path) -> None:
 load_env(ROOT / ".env")
 PORT = int(os.environ.get("PORT", "4190"))
 CHECKO_API_KEY = os.environ.get("CHECKO_API_KEY", "")
+ALLOW_PAID = os.environ.get('GRO_ALLOW_PAID_REQUESTS', 'false').lower() == 'true'
+GATE = CheckoGate(os.environ.get('GRO_CHECKO_STATE_DIR', '/var/lib/gro-checking'))
 
 
 class Handler(SimpleHTTPRequestHandler):
     server_version = "GroChecking/1.0"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(PUBLIC_DIR), **kwargs)
@@ -42,6 +49,15 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_json(404, {"error": "Метод не найден"})
 
     def do_GET(self):
+        if self.path.split('?', 1)[0] == '/health':
+            try:
+                budget = GATE.status()
+                self.send_json(200, {'ok': True, 'service': 'checking', 'paidRequestsEnabled': ALLOW_PAID,
+                                    'checkoConfigured': bool(CHECKO_API_KEY), 'budget': budget,
+                                    'integrationTestReady': False, 'integrationRequestAuthorized': False})
+            except StorageUnavailable:
+                self.send_json(503, {'ok': False, 'service': 'checking', 'error': 'budget_storage_unavailable'})
+            return
         if self.path == "/":
             self.path = "/index.html"
         super().do_GET()
@@ -52,18 +68,16 @@ class Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def handle_company(self):
-        if not CHECKO_API_KEY:
-            self.send_json(500, {
-                "error": "API-ключ Чекко не настроен. Укажите CHECKO_API_KEY в файле .env и перезапустите сервис."
-            })
-            return
-
         try:
             length = int(self.headers.get("Content-Length", "0"))
+            if length < 0:
+                raise ValueError('invalid length')
             if length > 2048:
                 self.send_json(413, {"error": "Слишком большой запрос"})
                 return
             payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError('object required')
         except Exception:
             self.send_json(400, {"error": "Некорректный запрос"})
             return
@@ -72,36 +86,73 @@ class Handler(SimpleHTTPRequestHandler):
         if not re.fullmatch(r"\d{10}|\d{12}", inn):
             self.send_json(400, {"error": "Введите корректный ИНН: 10 цифр для организации или 12 цифр для ИП."})
             return
+        if not ALLOW_PAID:
+            self.send_json(503, {'error': 'Тестовая копия: платные запросы Checko отключены.', 'staging': True})
+            return
+        if not CHECKO_API_KEY:
+            self.send_json(503, {'error': 'Сервис проверки временно недоступен. Попробуйте позже.'})
+            return
         entity_type = "entrepreneur" if len(inn) == 12 else "company"
 
         try:
             checko_payload = request_checko(inn, entity_type)
+        except LimitReached as error:
+            chinese = urllib.parse.urlsplit(self.headers.get('Referer', '')).path.startswith('/zh/')
+            message = ('今日网站查询次数已用完，请于莫斯科时间明天00:00后重试。已缓存的有效报告仍可查看。' if chinese else
+                       'Дневной лимит проверок сайта исчерпан. Попробуйте завтра после 00:00 МСК. Актуальные отчёты из кэша остаются доступны.')
+            self.send_json(429, {'error': message, 'code': 'daily_checko_limit', 'resetAt': error.reset_at},
+                           {'Retry-After': str(error.retry_after)})
+            return
+        except StorageUnavailable:
+            self.send_json(503, {'error': 'Проверка временно недоступна. Попробуйте позже.', 'code': 'budget_storage_unavailable'})
+            return
+        except LookupBusy:
+            self.send_json(503, {'error': 'Проверка уже выполняется. Повторите запрос немного позже.', 'code': 'lookup_in_progress'})
+            return
         except Exception as error:
-            print(f"Checko request failed: {error}", file=sys.stderr)
+            print(f"Checko request failed: {type(error).__name__}", file=sys.stderr)
             self.send_json(502, {"error": "Сервис проверки временно недоступен. Попробуйте позже."})
             return
 
         meta = checko_payload.get("meta") or {}
         if meta.get("status") == "error":
-            self.send_json(400, {"error": meta.get("message") or "Контрагент не найден."})
+            self.send_json(400, {"error": "Контрагент не найден или запрос отклонён провайдером."})
+            return
+        data = checko_payload.get('data') or {}
+        if not isinstance(data, dict) or str(data.get('ИНН', '')) != inn:
+            self.send_json(404, {'error': 'Не найдено ни одной организации или ИП с указанными реквизитами.'})
             return
 
-        if entity_type == "entrepreneur":
-            self.send_json(200, normalize_entrepreneur(checko_payload))
-        else:
-            self.send_json(200, normalize_company(checko_payload))
+        try:
+            normalized = normalize_entrepreneur(checko_payload) if entity_type == 'entrepreneur' else normalize_company(checko_payload)
+        except Exception as error:
+            print(f'Checko normalization failed: {type(error).__name__}', file=sys.stderr)
+            self.send_json(502, {'error': 'Не удалось обработать сведения. Попробуйте позже.'})
+            return
+        self.send_json(200, normalized)
 
-    def send_json(self, status: int, payload: dict):
+    def send_json(self, status: int, payload: dict, headers=None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
 
 def request_checko(inn: str, entity_type: str) -> dict:
+    return GATE.lookup(inn, entity_type, _request_checko_once)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # One reservation must never become several HTTP calls.
+
+
+def _request_checko_once(inn: str, entity_type: str) -> dict:
     body = urllib.parse.urlencode({"key": CHECKO_API_KEY, "inn": inn}).encode("utf-8")
     path = "entrepreneur" if entity_type == "entrepreneur" else "company"
     request = urllib.request.Request(
@@ -110,7 +161,9 @@ def request_checko(inn: str, entity_type: str) -> dict:
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=20) as response:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    print('event=checko_request_started', flush=True)
+    with opener.open(request, timeout=20) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -432,6 +485,8 @@ def format_number(value) -> str:
 
 
 if __name__ == "__main__":
-    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    os.umask(0o077)
+    server = ThreadingHTTPServer((os.environ.get('GRO_BIND_HOST', '127.0.0.1'), PORT), Handler)
+    server.daemon_threads = True
     print(f"Checking service: http://127.0.0.1:{PORT}/")
     server.serve_forever()
